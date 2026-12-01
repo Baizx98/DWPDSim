@@ -111,6 +111,8 @@ class StoragePolicyConfig:
     everglint_target_life_years: float = 0.0
     everglint_dual_step_kappa: float = 0.0
     everglint_dual_window_ns: int = 600 * 1_000_000_000
+    everglint_use_prefix_monotonicity: bool = True
+    everglint_victim_remaining_residence: bool = False
 
 
 @dataclass(frozen=True, slots=True)

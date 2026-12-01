@@ -50,6 +50,8 @@ struct EverglintJointPolicyConfig {
     double target_life_years = 0.0;
     double dual_step_kappa = 0.0;
     std::uint64_t dual_window_ns = 600ULL * 1000000000ULL;
+    bool use_prefix_monotonicity = true;
+    bool victim_remaining_residence = false;
 };
 
 struct EverglintDualSample {
@@ -124,6 +126,9 @@ class EverglintJointPolicy final : public JointCachePolicy {
     }
     const std::array<EverglintClassCounters, 4>& stratum_counters() const noexcept {
         return stratum_counters_;
+    }
+    std::uint64_t prefix_overflow_fallbacks() const noexcept {
+        return prefix_overflow_fallbacks_;
     }
 
   private:
@@ -216,12 +221,15 @@ class EverglintJointPolicy final : public JointCachePolicy {
     double survival_prob(
         const NodeMeta& meta,
         StorageTier tier,
-        const StorageView& storage
+        const StorageView& storage,
+        bool is_victim = false
     ) const noexcept;
     double uniform_survival_prob(
         const NodeMeta& meta,
-        const StorageView& storage
+        const StorageView& storage,
+        bool is_victim = false
     ) const noexcept;
+    static bool has_slc_ancestor(NodeId id, const RadixTree& tree) noexcept;
     std::pair<double, double> predict_node(const NodeMeta& meta) const noexcept;
     double block_recompute_cost(const NodeMeta& meta) const noexcept;
     std::uint64_t tier_capacity_limit(StorageTier tier, const StorageView& storage) const noexcept;
@@ -291,6 +299,7 @@ class EverglintJointPolicy final : public JointCachePolicy {
     double global_residence_ema_ = 0.0;
     std::uint64_t global_eviction_samples_ = 0;
     double global_write_blocks_per_req_ema_ = 0.0;
+    mutable std::uint64_t prefix_overflow_fallbacks_ = 0;
 };
 
 }  // namespace dwpdsim

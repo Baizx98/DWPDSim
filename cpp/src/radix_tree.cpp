@@ -251,6 +251,16 @@ std::size_t RadixTree::size() const noexcept {
     return active_nodes_;
 }
 
+std::vector<NodeId> RadixTree::active_node_ids() const {
+    std::vector<NodeId> ids;
+    ids.reserve(node_index_.size());
+    for (const auto& [node_id, slot_idx] : node_index_) {
+        static_cast<void>(slot_idx);
+        ids.push_back(node_id);
+    }
+    return ids;
+}
+
 NodeSlot RadixTree::slot(NodeId node_id) const noexcept {
     return node_index_.find(node_id)->second;
 }

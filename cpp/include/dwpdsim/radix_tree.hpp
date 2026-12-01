@@ -45,6 +45,7 @@ class RadixTree {
     void release_detached(NodeId node_id) noexcept;
 
     std::size_t size() const noexcept;
+    std::vector<NodeId> active_node_ids() const;
 
   private:
     struct NodeRecord {

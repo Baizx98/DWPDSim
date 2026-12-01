@@ -766,14 +766,20 @@ double EverglintJointPolicy::effective_residence(
 double EverglintJointPolicy::survival_prob(
     const NodeMeta& meta,
     StorageTier tier,
-    const StorageView& storage
+    const StorageView& storage,
+    bool is_victim
 ) const noexcept {
     if (!config_.use_survival) {
         return 1.0;
     }
-    const double res = effective_residence(tier, storage);
+    double res = effective_residence(tier, storage);
     if (res <= 0.0) {
         return 1.0;
+    }
+    if (is_victim && config_.victim_remaining_residence && meta.write_req_seq > 0 &&
+        current_req_seq_ > meta.write_req_seq) {
+        const double elapsed = static_cast<double>(current_req_seq_ - meta.write_req_seq);
+        res = std::max(1.0, res - elapsed);
     }
     const double idle_age =
         current_req_seq_ > meta.last_req_seq
@@ -792,7 +798,8 @@ double EverglintJointPolicy::survival_prob(
 
 double EverglintJointPolicy::uniform_survival_prob(
     const NodeMeta& meta,
-    const StorageView& storage
+    const StorageView& storage,
+    bool is_victim
 ) const noexcept {
     if (!config_.use_survival) {
         return 1.0;
@@ -815,6 +822,11 @@ double EverglintJointPolicy::uniform_survival_prob(
     if (res <= 0.0) {
         return 1.0;
     }
+    if (is_victim && config_.victim_remaining_residence && meta.write_req_seq > 0 &&
+        current_req_seq_ > meta.write_req_seq) {
+        const double elapsed = static_cast<double>(current_req_seq_ - meta.write_req_seq);
+        res = std::max(1.0, res - elapsed);
+    }
     const double idle_age =
         current_req_seq_ > meta.last_req_seq
             ? static_cast<double>(current_req_seq_ - meta.last_req_seq)
@@ -828,6 +840,21 @@ double EverglintJointPolicy::uniform_survival_prob(
         config_.prior_weight,
         config_.use_jensen_exact
     );
+}
+
+bool EverglintJointPolicy::has_slc_ancestor(NodeId id, const RadixTree& tree) noexcept {
+    if (!tree.contains(id)) {
+        return false;
+    }
+    auto anc = tree.parent(id);
+    while (anc.has_value() && tree.contains(*anc)) {
+        const Node& anode = tree.node(*anc);
+        if (anode.on_storage && anode.storage_tier == StorageTier::Slc) {
+            return true;
+        }
+        anc = tree.parent(*anc);
+    }
+    return false;
 }
 
 std::pair<double, double> EverglintJointPolicy::predict_node(
@@ -927,8 +954,8 @@ EverglintJointPolicy::collect_victim_candidates(
             const auto [p_e, tau_e] = predict_node(mit->second);
             static_cast<void>(tau_e);
             const double q_e = (mode_ == Mode::Everglint)
-                                   ? survival_prob(mit->second, tier, storage)
-                                   : uniform_survival_prob(mit->second, storage);
+                                   ? survival_prob(mit->second, tier, storage, true)
+                                   : uniform_survival_prob(mit->second, storage, true);
             const double c_e = block_recompute_cost(mit->second);
             chain_loss += p_e * q_e * c_e;
             chain.nodes_bottom_up.push_back(*cur);
@@ -1004,8 +1031,8 @@ bool EverglintJointPolicy::select_ssd_victims(
             const auto [p_e, tau_e] = predict_node(meta);
             static_cast<void>(tau_e);
             const double q_e = (mode_ == Mode::Everglint)
-                                   ? survival_prob(meta, tier, storage)
-                                   : uniform_survival_prob(meta, storage);
+                                   ? survival_prob(meta, tier, storage, true)
+                                   : uniform_survival_prob(meta, storage, true);
             out_replacement_loss += p_e * q_e * block_recompute_cost(meta);
             out_victims.push_back(id);
             ++freed;
@@ -1043,8 +1070,8 @@ bool EverglintJointPolicy::select_ssd_victims(
                 const auto [p_e, tau_e] = predict_node(mit->second);
                 static_cast<void>(tau_e);
                 const double q_e = (mode_ == Mode::Everglint)
-                                       ? survival_prob(mit->second, tier, storage)
-                                       : uniform_survival_prob(mit->second, storage);
+                                       ? survival_prob(mit->second, tier, storage, true)
+                                       : uniform_survival_prob(mit->second, storage, true);
                 out_replacement_loss += p_e * q_e * block_recompute_cost(mit->second);
                 out_victims.push_back(*cur);
                 ++freed;
@@ -1066,6 +1093,18 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
         context.request.protected_prefix.end()
     );
     protected_set.insert(context.node_id);
+
+    // Protect all current-request prefix ancestors from Drop and SSD-victim eviction so
+    // inserting context.node_id never creates an orphaned node (strict Prefix Closure even
+    // when a single prompt exceeds DRAM capacity). Ancestors remain eligible for CleanEvict
+    // and root-side Move-to-SSD because their cached copy stays resident on SSD.
+    std::unordered_set<NodeId> active_ancestors;
+    for (auto anc = context.parent_id; anc.has_value() && tree.contains(*anc);
+         anc = tree.parent(*anc)) {
+        active_ancestors.insert(*anc);
+    }
+    std::unordered_set<NodeId> drop_forbidden = protected_set;
+    drop_forbidden.insert(active_ancestors.begin(), active_ancestors.end());
 
     // 1. Clean DRAM eviction (already has SSD copy -> 0 write, 0 recompute loss).
     if (!dram_clean_set_.empty()) {
@@ -1095,7 +1134,7 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
             if (scanned >= config_.candidate_limit) {
                 break;
             }
-            if (protected_set.count(leaf_id) || !tree.contains(leaf_id)) {
+            if (drop_forbidden.count(leaf_id) || !tree.contains(leaf_id)) {
                 continue;
             }
             ++scanned;
@@ -1104,7 +1143,7 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
             std::optional<NodeId> cur = leaf_id;
             double total_loss = 0.0;
             while (cur.has_value() && chunk_bottom_up.size() < config_.chunk_blocks) {
-                if (protected_set.count(*cur) || !tree.contains(*cur)) {
+                if (drop_forbidden.count(*cur) || !tree.contains(*cur)) {
                     break;
                 }
                 const Node& node = tree.node(*cur);
@@ -1147,7 +1186,7 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
     auto get_tier_candidates = [&](StorageTier tier) -> const std::vector<VictimChain>& {
         const std::size_t idx = storage_tier_index(tier);
         if (!tier_candidates_ready[idx]) {
-            tier_victim_candidates[idx] = collect_victim_candidates(tier, protected_set, storage);
+            tier_victim_candidates[idx] = collect_victim_candidates(tier, drop_forbidden, storage);
             tier_candidates_ready[idx] = true;
         }
         return tier_victim_candidates[idx];
@@ -1198,12 +1237,7 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
         const std::uint64_t write_bytes = m * block_size;
         const auto& root_meta = nodes_.at(root_id);
 
-        const auto parent_opt = tree.parent(root_id);
-        const bool parent_on_ssd =
-            parent_opt.has_value() && tree.contains(*parent_opt) &&
-            tree.node(*parent_opt).on_storage;
-        const bool parent_in_slc =
-            parent_on_ssd && tree.node(*parent_opt).storage_tier == StorageTier::Slc;
+        const bool ancestor_in_slc = has_slc_ancestor(root_id, tree);
 
         std::optional<StorageTier> session_tier;
         if (config_.use_session_coherence && root_meta.session_id != 0) {
@@ -1216,8 +1250,9 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
         std::vector<StorageTier> candidate_tiers;
         bool stop_after_first_feasible = false;
         if (mode_ == Mode::Everglint) {
-            if (config_.use_session_coherence && parent_in_slc) {
-                // Hard prefix-monotonicity: children of an SLC prefix never pin SLC from TLC.
+            if (config_.use_prefix_monotonicity && ancestor_in_slc) {
+                // Hard prefix-monotonicity across the full ancestor chain:
+                // descendants of any pSLC ancestor never pin pSLC from TLC.
                 candidate_tiers = config_.allow_drop
                                       ? std::vector<StorageTier>{StorageTier::Slc}
                                       : std::vector<StorageTier>{StorageTier::Slc, StorageTier::Tlc};
@@ -1260,7 +1295,7 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
                     tier,
                     need,
                     get_tier_candidates(tier),
-                    protected_set,
+                    drop_forbidden,
                     storage,
                     victims,
                     replacement_loss
@@ -1313,28 +1348,91 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
         return *best_plan;
     }
 
-    // Fallback: free an unprotected DRAM leaf (or deepest non-active leaf if all protected).
-    for (const auto& [recency, leaf_id] : dram_leaf_set_) {
-        if (leaf_id != context.node_id && !protected_set.count(leaf_id) && tree.contains(leaf_id)) {
-            JointEvictionPlan plan;
-            plan.kind = JointActionKind::Drop;
-            plan.memory_nodes = {leaf_id};
-            return plan;
-        }
-    }
-    for (const auto& [recency, leaf_id] : dram_leaf_set_) {
-        if (leaf_id != context.node_id && tree.contains(leaf_id)) {
-            JointEvictionPlan plan;
-            plan.kind = JointActionKind::Drop;
-            plan.memory_nodes = {leaf_id};
-            return plan;
-        }
-    }
+    // Guaranteed-progress fallback preserving Prefix Closure whenever DRAM + SSD can hold the prompt:
+    // Fallback A: CleanEvict any DRAM node that already has an SSD replica (0 I/O, preserves closure).
     for (const auto& [recency, id] : dram_clean_set_) {
         if (id != context.node_id && tree.contains(id)) {
             JointEvictionPlan plan;
             plan.kind = JointActionKind::CleanEvict;
             plan.memory_nodes = {id};
+            return plan;
+        }
+    }
+    // Fallback B: Drop any unprotected, non-ancestor DRAM leaf (preserves closure and protected prefix).
+    for (const auto& [recency, leaf_id] : dram_leaf_set_) {
+        if (leaf_id != context.node_id && !drop_forbidden.count(leaf_id) &&
+            tree.contains(leaf_id)) {
+            JointEvictionPlan plan;
+            plan.kind = JointActionKind::Drop;
+            plan.memory_nodes = {leaf_id};
+            return plan;
+        }
+    }
+    // Fallback C: Move a protected root-side DRAM node (even from active_ancestors when L > DRAM)
+    // to SSD so the prefix stays cached on SSD and Prefix Closure + protected hits are preserved.
+    for (const auto& [recency, root_id] : dram_root_set_) {
+        if (root_id == context.node_id || !tree.contains(root_id)) {
+            continue;
+        }
+        const bool ancestor_in_slc = has_slc_ancestor(root_id, tree);
+        std::vector<StorageTier> fallback_tiers;
+        if (mode_ == Mode::GandalfTlc) {
+            fallback_tiers = {StorageTier::Tlc};
+        } else if (mode_ == Mode::GandalfSlc) {
+            fallback_tiers = {StorageTier::Slc};
+        } else if (config_.use_prefix_monotonicity && ancestor_in_slc) {
+            fallback_tiers = {StorageTier::Slc, StorageTier::Tlc};
+        } else {
+            fallback_tiers = {StorageTier::Tlc, StorageTier::Slc};
+        }
+        for (StorageTier tier : fallback_tiers) {
+            const std::uint64_t hard_cap = storage.storage().tier(tier).capacity_blocks();
+            if (hard_cap == 0) {
+                continue;
+            }
+            const std::uint64_t used = storage.storage().tier(tier).used_blocks();
+            const std::uint64_t need = used + 1 > hard_cap ? (used + 1 - hard_cap) : 0;
+            std::vector<NodeId> victims;
+            double replacement_loss = 0.0;
+            if (need == 0 || select_ssd_victims(
+                    tier,
+                    need,
+                    get_tier_candidates(tier),
+                    drop_forbidden,
+                    storage,
+                    victims,
+                    replacement_loss
+                )) {
+                const auto& root_meta = nodes_.at(root_id);
+                JointEvictionPlan plan;
+                plan.kind = tier == StorageTier::Slc ? JointActionKind::MoveToSlc
+                                                     : JointActionKind::MoveToTlc;
+                plan.memory_nodes = {root_id};
+                plan.target_tier = tier;
+                plan.stream_id = stream_for(tier, root_meta.session_id, root_id, storage);
+                plan.ssd_trim_nodes = std::move(victims);
+                return plan;
+            }
+        }
+    }
+    // Fallback D: Drop any non-ancestor protected DRAM leaf if SSD cannot absorb it (preserves closure).
+    for (const auto& [recency, leaf_id] : dram_leaf_set_) {
+        if (leaf_id != context.node_id && !active_ancestors.count(leaf_id) &&
+            tree.contains(leaf_id)) {
+            JointEvictionPlan plan;
+            plan.kind = JointActionKind::Drop;
+            plan.memory_nodes = {leaf_id};
+            return plan;
+        }
+    }
+    // Fallback E: Physical capacity overflow (single request exceeds DRAM + usable SSD).
+    // Evict a DRAM leaf and record the explicit overflow counter for auditability.
+    for (const auto& [recency, leaf_id] : dram_leaf_set_) {
+        if (leaf_id != context.node_id && tree.contains(leaf_id)) {
+            ++prefix_overflow_fallbacks_;
+            JointEvictionPlan plan;
+            plan.kind = JointActionKind::Drop;
+            plan.memory_nodes = {leaf_id};
             return plan;
         }
     }
@@ -1413,8 +1511,8 @@ std::vector<std::pair<StorageTier, NodeId>> EverglintJointPolicy::collect_proact
                 const auto [p_e, tau_e] = predict_node(mit->second);
                 static_cast<void>(tau_e);
                 const double q_e = (mode_ == Mode::Everglint)
-                                       ? survival_prob(mit->second, tier, storage)
-                                       : uniform_survival_prob(mit->second, storage);
+                                       ? survival_prob(mit->second, tier, storage, true)
+                                       : uniform_survival_prob(mit->second, storage, true);
                 const double val = p_e * q_e * block_recompute_cost(mit->second);
                 if (val >= trim_threshold) {
                     break;

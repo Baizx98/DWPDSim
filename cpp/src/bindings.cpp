@@ -455,7 +455,9 @@ PYBIND11_MODULE(_core, module) {
                          std::uint64_t everglint_gandalf_hash_salt,
                          double everglint_target_life_years,
                          double everglint_dual_step_kappa,
-                         std::uint64_t everglint_dual_window_ns
+                         std::uint64_t everglint_dual_window_ns,
+                         bool everglint_use_prefix_monotonicity,
+                         bool everglint_victim_remaining_residence
                      ) {
                 if (storage_policy == "everglint_joint") {
                     const EverglintJointPolicyConfig joint_cfg{
@@ -492,6 +494,8 @@ PYBIND11_MODULE(_core, module) {
                         everglint_target_life_years,
                         everglint_dual_step_kappa,
                         everglint_dual_window_ns,
+                        everglint_use_prefix_monotonicity,
+                        everglint_victim_remaining_residence,
                     };
                     return std::make_unique<Simulator>(
                         std::move(config),
@@ -672,7 +676,9 @@ PYBIND11_MODULE(_core, module) {
             py::arg("everglint_gandalf_hash_salt") = 47ULL,
             py::arg("everglint_target_life_years") = 0.0,
             py::arg("everglint_dual_step_kappa") = 0.0,
-            py::arg("everglint_dual_window_ns") = 600000000000ULL
+            py::arg("everglint_dual_window_ns") = 600000000000ULL,
+            py::arg("everglint_use_prefix_monotonicity") = true,
+            py::arg("everglint_victim_remaining_residence") = false
         )
         .def("storage_performance", [](const Simulator& simulator) {
             py::dict result;
@@ -770,6 +776,73 @@ PYBIND11_MODULE(_core, module) {
                 trace.append(std::move(item));
             }
             result["dual_trace"] = std::move(trace);
+            result["prefix_overflow_fallbacks"] = pol->prefix_overflow_fallbacks();
+            return result;
+        })
+        .def("verify_invariants", [](const Simulator& simulator) {
+            const RadixTree& tree = simulator.tree();
+            const StorageState& storage = simulator.storage();
+            const auto ids = tree.active_node_ids();
+            std::uint64_t mem_nodes = 0;
+            std::uint64_t slc_nodes = 0;
+            std::uint64_t tlc_nodes = 0;
+            std::uint64_t dual_nodes = 0;
+            std::uint64_t global_closure_violations = 0;
+            std::uint64_t ssd_closure_violations = 0;
+            std::uint64_t monotonicity_violations = 0;
+            for (NodeId id : ids) {
+                const Node& n = tree.node(id);
+                if (n.in_memory) { ++mem_nodes; }
+                if (n.on_storage) {
+                    if (n.storage_tier == StorageTier::Slc) { ++slc_nodes; }
+                    else { ++tlc_nodes; }
+                }
+                if (n.in_memory && n.on_storage) { ++dual_nodes; }
+                const bool cached = n.in_memory || n.on_storage;
+                const auto p = tree.parent(id);
+                if (cached && p.has_value()) {
+                    const Node& pn = tree.node(*p);
+                    if (!pn.in_memory && !pn.on_storage) {
+                        ++global_closure_violations;
+                    }
+                }
+                if (n.on_storage && p.has_value()) {
+                    const Node& pn = tree.node(*p);
+                    if (!pn.on_storage) {
+                        ++ssd_closure_violations;
+                    }
+                }
+                if (n.on_storage && n.storage_tier == StorageTier::Tlc) {
+                    auto anc = p;
+                    while (anc.has_value() && tree.contains(*anc)) {
+                        const Node& an = tree.node(*anc);
+                        if (an.on_storage && an.storage_tier == StorageTier::Slc) {
+                            ++monotonicity_violations;
+                            break;
+                        }
+                        anc = tree.parent(*anc);
+                    }
+                }
+            }
+            const std::uint64_t slc_used = storage.tier(StorageTier::Slc).used_blocks();
+            const std::uint64_t tlc_used = storage.tier(StorageTier::Tlc).used_blocks();
+            const std::uint64_t slc_cap = storage.tier(StorageTier::Slc).capacity_blocks();
+            const std::uint64_t tlc_cap = storage.tier(StorageTier::Tlc).capacity_blocks();
+            const std::uint64_t mem_cap = simulator.memory_capacity_blocks();
+            std::uint64_t cap_violations = 0;
+            if (mem_nodes > mem_cap) { ++cap_violations; }
+            if (slc_nodes != slc_used || slc_used > slc_cap) { ++cap_violations; }
+            if (tlc_nodes != tlc_used || tlc_used > tlc_cap) { ++cap_violations; }
+            py::dict result;
+            result["active_nodes"] = ids.size();
+            result["memory_nodes"] = mem_nodes;
+            result["slc_nodes"] = slc_nodes;
+            result["tlc_nodes"] = tlc_nodes;
+            result["dual_replica_nodes"] = dual_nodes;
+            result["global_prefix_closure_violations"] = global_closure_violations;
+            result["ssd_prefix_closure_violations"] = ssd_closure_violations;
+            result["prefix_monotonicity_violations"] = monotonicity_violations;
+            result["capacity_violations"] = cap_violations;
             return result;
         })
         .def(

@@ -211,3 +211,141 @@ def test_everglint_new_ablations_promotion_dual_and_measurement_window(tmp_path)
         assert "class_counters" in diag and "dual_trace" in diag
         if name == "closed_loop":
             assert len(diag["dual_trace"]) > 0
+
+
+def test_everglint_prompt_exceeding_dram_preserves_prefix_closure(tmp_path):
+    """Single prompt longer than DRAM (40 > 16) must move root prefix to SSD, never orphan."""
+    cfg = SimulationConfig(
+        block_size_bytes=512,
+        memory=MemoryConfig(16 * 512),
+        slc=StorageTierConfig(32 * 512, 1),
+        tlc=StorageTierConfig(64 * 512, 1),
+        memory_policy=MemoryPolicyConfig(admit_storage_hits=True),
+        storage_policy=StoragePolicyConfig(
+            kind="everglint_joint",
+            everglint_mode="everglint",
+            everglint_wear_lambda=5.0e10,
+            everglint_slc_physical_bytes=40 * 512,
+            everglint_tlc_physical_bytes=80 * 512,
+            everglint_chunk_blocks=8,
+            everglint_trim_gamma=8.0,
+            logical_fill_fraction=0.98,
+        ),
+    )
+    prompt = list(range(1, 41))
+    with DWPDSimulator(cfg, tmp_path / "long_prompt.csv") as sim:
+        sim.process(1_000_000, 1, 100, prompt)
+        inv1 = sim._core.verify_invariants()
+        assert inv1["global_prefix_closure_violations"] == 0
+        assert inv1["ssd_prefix_closure_violations"] == 0
+        assert inv1["prefix_monotonicity_violations"] == 0
+        assert inv1["capacity_violations"] == 0
+        assert sim._core.everglint_diagnostics()["prefix_overflow_fallbacks"] == 0
+        sim.process(2_000_000, 2, 100, prompt)
+        inv2 = sim._core.verify_invariants()
+        assert inv2["global_prefix_closure_violations"] == 0
+        assert inv2["ssd_prefix_closure_violations"] == 0
+        assert inv2["prefix_monotonicity_violations"] == 0
+        assert inv2["capacity_violations"] == 0
+    st = sim.stats()
+    # Second request must hit the entire 40-block prefix across DRAM + SSD!
+    assert (
+        st["accesses"]["memory_hits"]
+        + st["accesses"]["slc_hits"]
+        + st["accesses"]["tlc_hits"]
+        == 40
+    )
+
+
+def test_everglint_randomized_branching_multireplica_invariants(tmp_path):
+    """Randomized stress test: branching, shared prefixes, multi-replica promotions,
+    capacity boundaries, and L > DRAM prompts must preserve all invariants every step."""
+    import random
+
+    rng = random.Random(2026)
+    cfg = SimulationConfig(
+        block_size_bytes=512,
+        memory=MemoryConfig(16 * 512),
+        slc=StorageTierConfig(24 * 512, 1),
+        tlc=StorageTierConfig(48 * 512, 1),
+        memory_policy=MemoryPolicyConfig(admit_storage_hits=True),
+        storage_policy=StoragePolicyConfig(
+            kind="everglint_joint",
+            everglint_mode="everglint",
+            everglint_wear_lambda=1.0e5,
+            everglint_slc_physical_bytes=30 * 512,
+            everglint_tlc_physical_bytes=60 * 512,
+            everglint_chunk_blocks=4,
+            everglint_trim_gamma=4.0,
+            everglint_use_prefix_monotonicity=True,
+            everglint_victim_remaining_residence=True,
+            logical_fill_fraction=0.95,
+        ),
+    )
+
+    # Shared system prefixes + branching session trees + occasional long prompts (> DRAM=16)
+    shared_roots = [[10, 11, 12], [20, 21, 22, 23]]
+    session_branches: dict[int, list[list[int]]] = {}
+    next_hash = 1000
+    t_ns = 0
+    with DWPDSimulator(cfg, tmp_path / "rand_stress.csv") as sim:
+        for req_id in range(1, 301):
+            t_ns += rng.randint(1_000_000, 50_000_000)
+            sid = rng.randint(1, 14)
+            if sid not in session_branches or rng.random() < 0.15:
+                base = list(rng.choice(shared_roots)) if rng.random() < 0.5 else []
+                ext_len = rng.randint(3, 10)
+                seq = base + list(range(next_hash, next_hash + ext_len))
+                next_hash += ext_len
+                session_branches.setdefault(sid, []).append(seq)
+            else:
+                parent_seq = rng.choice(session_branches[sid])
+                # Branch from an earlier prefix depth or extend current leaf
+                cut = rng.randint(1, len(parent_seq))
+                add_len = rng.randint(0, 8)
+                if rng.random() < 0.08:
+                    # Occasional prompt longer than DRAM (18..24 blocks > 16 DRAM)
+                    add_len = max(add_len, 20 - cut)
+                seq = parent_seq[:cut] + list(range(next_hash, next_hash + add_len))
+                next_hash += add_len
+                if len(seq) > 30:
+                    seq = seq[:30]
+                session_branches[sid].append(seq)
+            sim.process(t_ns, req_id, sid, seq)
+            inv = sim._core.verify_invariants()
+            assert inv["global_prefix_closure_violations"] == 0, f"req {req_id}: {inv}"
+            assert inv["ssd_prefix_closure_violations"] == 0, f"req {req_id}: {inv}"
+            assert inv["prefix_monotonicity_violations"] == 0, f"req {req_id}: {inv}"
+            assert inv["capacity_violations"] == 0, f"req {req_id}: {inv}"
+        assert sim._core.everglint_diagnostics()["prefix_overflow_fallbacks"] == 0
+
+
+def test_everglint_decoupled_monotonicity_and_session_hysteresis(tmp_path):
+    """Verify prefix monotonicity and soft session hysteresis can be toggled independently."""
+    reqs = sample_agent_requests()
+    for mono in (True, False):
+        for coh in (True, False):
+            cfg = SimulationConfig(
+                block_size_bytes=512,
+                memory=MemoryConfig(4 * 512),
+                slc=StorageTierConfig(6 * 512, 1),
+                tlc=StorageTierConfig(12 * 512, 1),
+                memory_policy=MemoryPolicyConfig(admit_storage_hits=True),
+                storage_policy=StoragePolicyConfig(
+                    kind="everglint_joint",
+                    everglint_mode="everglint",
+                    everglint_wear_lambda=1.0e5,
+                    everglint_chunk_blocks=2,
+                    everglint_use_prefix_monotonicity=mono,
+                    everglint_use_session_coherence=coh,
+                    logical_fill_fraction=1.0,
+                ),
+            )
+            with DWPDSimulator(cfg, tmp_path / f"m{int(mono)}_c{int(coh)}.csv") as sim:
+                sim.run(reqs)
+                inv = sim._core.verify_invariants()
+                assert inv["global_prefix_closure_violations"] == 0
+                assert inv["ssd_prefix_closure_violations"] == 0
+                assert inv["capacity_violations"] == 0
+                if mono:
+                    assert inv["prefix_monotonicity_violations"] == 0
