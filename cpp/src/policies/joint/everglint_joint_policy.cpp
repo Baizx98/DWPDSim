@@ -130,8 +130,18 @@ EverglintJointPolicy::Mode EverglintJointPolicy::parse_mode(const std::string& m
     if (mode == "gandalf_wear_share") {
         return Mode::GandalfWearShare;
     }
+    if (mode == "gandalf_dyn_wear") {
+        return Mode::GandalfDynWear;
+    }
+    if (mode == "seq_lru") {
+        return Mode::SeqLru;
+    }
+    if (mode == "seq_value") {
+        return Mode::SeqValue;
+    }
     throw std::invalid_argument(
-        "everglint mode must be everglint, gandalf_tlc, gandalf_slc, or gandalf_wear_share"
+        "everglint mode must be everglint, gandalf_tlc, gandalf_slc, gandalf_wear_share, "
+        "gandalf_dyn_wear, seq_lru, or seq_value"
     );
 }
 
@@ -1127,8 +1137,8 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
     double best_loss_per_block = std::numeric_limits<double>::infinity();
     std::optional<JointEvictionPlan> best_plan;
 
-    // 2. Evaluate legal DRAM-leaf Drop candidates.
-    if (config_.allow_drop) {
+    // 2. Evaluate legal DRAM-leaf Drop candidates (skipped in SeqLru, which admits all).
+    if (config_.allow_drop && mode_ != Mode::SeqLru) {
         std::size_t scanned = 0;
         for (const auto& [recency, leaf_id] : dram_leaf_set_) {
             if (scanned >= config_.candidate_limit) {
@@ -1197,42 +1207,120 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
     const double tlc_b = region_budget_bytes(StorageTier::Tlc, storage);
     const double slc_target_share = slc_b / std::max(1.0, slc_b + tlc_b);
 
-    std::size_t scanned_roots = 0;
-    for (const auto& [recency, root_id] : dram_root_set_) {
-        if (scanned_roots >= config_.candidate_limit) {
-            break;
+    // Helper for dynamic-wear tier ordering (shared by GandalfDynWear, SeqLru, SeqValue).
+    auto dynamic_wear_tiers = [&](bool ancestor_in_slc, std::uint64_t write_bytes) -> std::vector<StorageTier> {
+        if (config_.use_prefix_monotonicity && ancestor_in_slc) {
+            ++mono_constrained_evals_;
+            return config_.allow_drop
+                       ? std::vector<StorageTier>{StorageTier::Slc}
+                       : std::vector<StorageTier>{StorageTier::Slc, StorageTier::Tlc};
         }
-        if (protected_set.count(root_id) || !tree.contains(root_id)) {
-            continue;
+        const double w_slc = marginal_wear(StorageTier::Slc, write_bytes, storage);
+        const double w_tlc = marginal_wear(StorageTier::Tlc, write_bytes, storage);
+        if (w_slc <= w_tlc) {
+            return {StorageTier::Slc, StorageTier::Tlc};
         }
-        ++scanned_roots;
+        return {StorageTier::Tlc, StorageTier::Slc};
+    };
 
-        std::vector<NodeId> chunk_top_down;
-        std::optional<NodeId> cur = root_id;
-        std::vector<NodeId> children;
-        while (cur.has_value() && chunk_top_down.size() < config_.chunk_blocks) {
-            if (protected_set.count(*cur) || !tree.contains(*cur)) {
+    // In SeqValue, Stage 1 decouples DRAM root eviction from SSD wear/tier by selecting the
+    // single lowest-recompute-value root chunk purely on DRAM value before Stage 2/3.
+    std::vector<std::pair<NodeId, std::vector<NodeId>>> root_chunks_to_eval;
+    if (mode_ == Mode::SeqValue) {
+        double best_dram_val = std::numeric_limits<double>::infinity();
+        NodeId best_root_id = 0;
+        std::vector<NodeId> best_chunk;
+        std::size_t scanned_sv = 0;
+        for (const auto& [recency, root_id] : dram_root_set_) {
+            if (scanned_sv >= config_.candidate_limit) {
                 break;
             }
-            const Node& node = tree.node(*cur);
-            if (!node.in_memory || node.on_storage) {
-                break;
+            if (protected_set.count(root_id) || !tree.contains(root_id)) {
+                continue;
             }
-            chunk_top_down.push_back(*cur);
-            if (tree.child_count(*cur) != 1) {
-                break;
+            ++scanned_sv;
+            std::vector<NodeId> chunk;
+            std::optional<NodeId> cur = root_id;
+            std::vector<NodeId> children;
+            double val_sum = 0.0;
+            while (cur.has_value() && chunk.size() < config_.chunk_blocks) {
+                if (protected_set.count(*cur) || !tree.contains(*cur)) {
+                    break;
+                }
+                const Node& node = tree.node(*cur);
+                if (!node.in_memory || node.on_storage) {
+                    break;
+                }
+                const auto& meta = nodes_.at(*cur);
+                const auto [p_i, tau_i] = predict_node(meta);
+                static_cast<void>(tau_i);
+                val_sum += p_i * block_recompute_cost(meta);
+                chunk.push_back(*cur);
+                if (tree.child_count(*cur) != 1) {
+                    break;
+                }
+                children.clear();
+                tree.children(*cur, children);
+                if (children.size() != 1) {
+                    break;
+                }
+                cur = children[0];
             }
-            children.clear();
-            tree.children(*cur, children);
-            if (children.size() != 1) {
-                break;
+            if (chunk.empty()) {
+                continue;
             }
-            cur = children[0];
+            const double val_per_blk = val_sum / static_cast<double>(chunk.size());
+            if (val_per_blk < best_dram_val) {
+                best_dram_val = val_per_blk;
+                best_root_id = root_id;
+                best_chunk = std::move(chunk);
+            }
         }
-        if (chunk_top_down.empty()) {
-            continue;
+        if (!best_chunk.empty()) {
+            root_chunks_to_eval.emplace_back(best_root_id, std::move(best_chunk));
         }
+    } else {
+        const std::size_t root_scan_cap =
+            (mode_ == Mode::SeqLru) ? 1 : static_cast<std::size_t>(config_.candidate_limit);
+        std::size_t scanned_roots = 0;
+        for (const auto& [recency, root_id] : dram_root_set_) {
+            if (scanned_roots >= root_scan_cap) {
+                break;
+            }
+            if (protected_set.count(root_id) || !tree.contains(root_id)) {
+                continue;
+            }
+            ++scanned_roots;
 
+            std::vector<NodeId> chunk_top_down;
+            std::optional<NodeId> cur = root_id;
+            std::vector<NodeId> children;
+            while (cur.has_value() && chunk_top_down.size() < config_.chunk_blocks) {
+                if (protected_set.count(*cur) || !tree.contains(*cur)) {
+                    break;
+                }
+                const Node& node = tree.node(*cur);
+                if (!node.in_memory || node.on_storage) {
+                    break;
+                }
+                chunk_top_down.push_back(*cur);
+                if (tree.child_count(*cur) != 1) {
+                    break;
+                }
+                children.clear();
+                tree.children(*cur, children);
+                if (children.size() != 1) {
+                    break;
+                }
+                cur = children[0];
+            }
+            if (!chunk_top_down.empty()) {
+                root_chunks_to_eval.emplace_back(root_id, std::move(chunk_top_down));
+            }
+        }
+    }
+
+    for (const auto& [root_id, chunk_top_down] : root_chunks_to_eval) {
         const std::uint64_t m = chunk_top_down.size();
         const std::uint64_t write_bytes = m * block_size;
         const auto& root_meta = nodes_.at(root_id);
@@ -1251,6 +1339,7 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
         bool stop_after_first_feasible = false;
         if (mode_ == Mode::Everglint) {
             if (config_.use_prefix_monotonicity && ancestor_in_slc) {
+                ++mono_constrained_evals_;
                 // Hard prefix-monotonicity across the full ancestor chain:
                 // descendants of any pSLC ancestor never pin pSLC from TLC.
                 candidate_tiers = config_.allow_drop
@@ -1266,6 +1355,10 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
             candidate_tiers = {StorageTier::Tlc};
         } else if (mode_ == Mode::GandalfSlc) {
             candidate_tiers = {StorageTier::Slc};
+        } else if (mode_ == Mode::GandalfDynWear || mode_ == Mode::SeqLru ||
+                   mode_ == Mode::SeqValue) {
+            candidate_tiers = dynamic_wear_tiers(ancestor_in_slc, write_bytes);
+            stop_after_first_feasible = true;
         } else {
             // Gandalf-WearShare: endurance-proportional affinity hash with configurable salt.
             const std::uint64_t key =
@@ -1291,28 +1384,35 @@ JointEvictionPlan EverglintJointPolicy::plan_eviction(
 
             std::vector<NodeId> victims;
             double replacement_loss = 0.0;
-            if (need > 0 && !select_ssd_victims(
-                    tier,
-                    need,
-                    get_tier_candidates(tier),
-                    drop_forbidden,
-                    storage,
-                    victims,
-                    replacement_loss
-                )) {
-                continue;
+            if (need > 0) {
+                const std::size_t tidx = storage_tier_index(tier);
+                ++reclaim_attempts_[tidx];
+                if (!select_ssd_victims(
+                        tier,
+                        need,
+                        get_tier_candidates(tier),
+                        drop_forbidden,
+                        storage,
+                        victims,
+                        replacement_loss
+                    )) {
+                    ++reclaim_failures_[tidx];
+                    continue;
+                }
             }
 
             double early_evict_loss = 0.0;
-            for (NodeId id : chunk_top_down) {
-                const auto& meta = nodes_.at(id);
-                const auto [p_i, tau_i] = predict_node(meta);
-                static_cast<void>(tau_i);
-                const double q_ik = (mode_ == Mode::Everglint)
-                                        ? survival_prob(meta, tier, storage)
-                                        : uniform_survival_prob(meta, storage);
-                const double c_i = block_recompute_cost(meta);
-                early_evict_loss += p_i * (1.0 - q_ik) * c_i;
+            if (mode_ != Mode::SeqLru && mode_ != Mode::SeqValue) {
+                for (NodeId id : chunk_top_down) {
+                    const auto& meta = nodes_.at(id);
+                    const auto [p_i, tau_i] = predict_node(meta);
+                    static_cast<void>(tau_i);
+                    const double q_ik = (mode_ == Mode::Everglint)
+                                            ? survival_prob(meta, tier, storage)
+                                            : uniform_survival_prob(meta, storage);
+                    const double c_i = block_recompute_cost(meta);
+                    early_evict_loss += p_i * (1.0 - q_ik) * c_i;
+                }
             }
 
             double wear_cost =

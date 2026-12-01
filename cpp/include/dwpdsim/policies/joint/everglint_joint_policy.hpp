@@ -130,6 +130,15 @@ class EverglintJointPolicy final : public JointCachePolicy {
     std::uint64_t prefix_overflow_fallbacks() const noexcept {
         return prefix_overflow_fallbacks_;
     }
+    const std::array<std::uint64_t, 2>& reclaim_attempts() const noexcept {
+        return reclaim_attempts_;
+    }
+    const std::array<std::uint64_t, 2>& reclaim_failures() const noexcept {
+        return reclaim_failures_;
+    }
+    std::uint64_t mono_constrained_evals() const noexcept {
+        return mono_constrained_evals_;
+    }
 
   private:
     static constexpr std::size_t kNumBuckets = 32;
@@ -193,6 +202,9 @@ class EverglintJointPolicy final : public JointCachePolicy {
         GandalfTlc,
         GandalfSlc,
         GandalfWearShare,
+        GandalfDynWear,
+        SeqLru,
+        SeqValue,
     };
 
     static Mode parse_mode(const std::string& mode);
@@ -300,6 +312,9 @@ class EverglintJointPolicy final : public JointCachePolicy {
     std::uint64_t global_eviction_samples_ = 0;
     double global_write_blocks_per_req_ema_ = 0.0;
     mutable std::uint64_t prefix_overflow_fallbacks_ = 0;
+    mutable std::array<std::uint64_t, 2> reclaim_attempts_{0, 0};
+    mutable std::array<std::uint64_t, 2> reclaim_failures_{0, 0};
+    mutable std::uint64_t mono_constrained_evals_ = 0;
 };
 
 }  // namespace dwpdsim

@@ -135,15 +135,38 @@ def test_everglint_is_strictly_causal_no_future_leakage(tmp_path):
     assert rows2[: len(rows1)] == rows1
 
 
-@pytest.mark.parametrize("mode", ["everglint", "gandalf_tlc", "gandalf_slc", "gandalf_wear_share"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "everglint",
+        "gandalf_tlc",
+        "gandalf_slc",
+        "gandalf_wear_share",
+        "gandalf_dyn_wear",
+        "seq_lru",
+        "seq_value",
+    ],
+)
 def test_all_joint_modes_and_ablations_run_cleanly(tmp_path, mode):
     reqs = sample_agent_requests()
     cfg = make_config(mode=mode, wear_lambda=1.0e4)
     with DWPDSimulator(cfg, tmp_path / f"{mode}.csv") as sim:
         sim.run(reqs)
+        inv = sim._core.verify_invariants()
+        snap = sim._core.ancestor_retention_snapshot()
+        diag = sim._core.everglint_diagnostics()
     st = sim.stats()
     assert st["memory"]["peak_resident_blocks"] <= 4
     assert st["relocation"]["destination_writes"]["blocks"] == 0
+    assert inv["global_prefix_closure_violations"] == 0
+    assert inv["ssd_prefix_closure_violations"] == 0
+    assert inv["capacity_violations"] == 0
+    assert snap["slc_blocks"] == inv["slc_nodes"]
+    assert snap["tlc_blocks"] == inv["tlc_nodes"]
+    assert "reclaim_attempts_slc" in diag and "reclaim_failures_slc" in diag
+    if mode in ("everglint", "gandalf_dyn_wear", "seq_lru", "seq_value"):
+        assert inv["prefix_monotonicity_violations"] == 0
+        assert snap["slc_cross_tier_dep_blocks"] == 0
     if mode == "gandalf_tlc":
         assert st["storage"]["slc"]["host_write_bytes"] == 0
         assert st["storage"]["tlc"]["host_write_bytes"] > 0

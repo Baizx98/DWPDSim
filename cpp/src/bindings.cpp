@@ -777,6 +777,111 @@ PYBIND11_MODULE(_core, module) {
             }
             result["dual_trace"] = std::move(trace);
             result["prefix_overflow_fallbacks"] = pol->prefix_overflow_fallbacks();
+            result["reclaim_attempts_slc"] = pol->reclaim_attempts()[0];
+            result["reclaim_attempts_tlc"] = pol->reclaim_attempts()[1];
+            result["reclaim_failures_slc"] = pol->reclaim_failures()[0];
+            result["reclaim_failures_tlc"] = pol->reclaim_failures()[1];
+            result["mono_constrained_evals"] = pol->mono_constrained_evals();
+            return result;
+        })
+        .def("ancestor_retention_snapshot", [](const Simulator& simulator) {
+            const RadixTree& tree = simulator.tree();
+            const auto ids = tree.active_node_ids();
+            // Compute descendant flags bottom-up via parent propagation for all active nodes.
+            // Bit 0: has DRAM descendant, Bit 1: has SLC descendant, Bit 2: has TLC descendant
+            std::unordered_map<NodeId, std::uint8_t> desc_mask;
+            desc_mask.reserve(ids.size());
+            std::uint64_t slc_blocks = 0, tlc_blocks = 0, dram_blocks = 0, dual_blocks = 0;
+            std::uint64_t tlc_with_slc_anc = 0;
+            for (NodeId id : ids) {
+                const Node& n = tree.node(id);
+                std::uint8_t self_bits = 0;
+                if (n.in_memory) {
+                    ++dram_blocks;
+                    self_bits |= 1u;
+                }
+                if (n.on_storage) {
+                    if (n.storage_tier == StorageTier::Slc) {
+                        ++slc_blocks;
+                        self_bits |= 2u;
+                    } else {
+                        ++tlc_blocks;
+                        self_bits |= 4u;
+                    }
+                }
+                if (n.in_memory && n.on_storage) {
+                    ++dual_blocks;
+                }
+                if (self_bits == 0) {
+                    continue;
+                }
+                bool saw_slc_anc = false;
+                auto anc = tree.parent(id);
+                while (anc.has_value() && tree.contains(*anc)) {
+                    auto& m = desc_mask[*anc];
+                    const bool is_slc_anc =
+                        tree.node(*anc).on_storage &&
+                        tree.node(*anc).storage_tier == StorageTier::Slc;
+                    if (is_slc_anc) {
+                        saw_slc_anc = true;
+                    }
+                    if ((m & self_bits) == self_bits && (!n.on_storage || n.storage_tier != StorageTier::Tlc || saw_slc_anc)) {
+                        break;
+                    }
+                    m |= self_bits;
+                    anc = tree.parent(*anc);
+                }
+                if (n.on_storage && n.storage_tier == StorageTier::Tlc && saw_slc_anc) {
+                    ++tlc_with_slc_anc;
+                }
+            }
+            std::uint64_t slc_cross_dep = 0;
+            std::uint64_t slc_pinned_tlc_no_dram = 0;
+            std::uint64_t slc_pinned_slc_only = 0;
+            std::uint64_t slc_pinned_dram_only = 0;
+            std::uint64_t slc_reclaimable = 0;
+            std::uint64_t tlc_reclaimable = 0;
+            for (NodeId id : ids) {
+                const Node& n = tree.node(id);
+                if (!n.on_storage) {
+                    continue;
+                }
+                const auto it = desc_mask.find(id);
+                const std::uint8_t dm = it != desc_mask.end() ? it->second : 0u;
+                if (n.storage_tier == StorageTier::Slc) {
+                    const bool has_tlc = (dm & 4u) != 0;
+                    const bool has_slc = (dm & 2u) != 0;
+                    const bool has_dram = (dm & 1u) != 0;
+                    if (has_tlc) {
+                        ++slc_cross_dep;
+                        if (!n.in_memory) {
+                            ++slc_pinned_tlc_no_dram;
+                        }
+                    } else if (has_slc) {
+                        ++slc_pinned_slc_only;
+                    } else if (has_dram) {
+                        ++slc_pinned_dram_only;
+                    } else if (!n.in_memory) {
+                        ++slc_reclaimable;
+                    }
+                } else {
+                    if (dm == 0u && !n.in_memory) {
+                        ++tlc_reclaimable;
+                    }
+                }
+            }
+            py::dict result;
+            result["slc_blocks"] = slc_blocks;
+            result["tlc_blocks"] = tlc_blocks;
+            result["dram_blocks"] = dram_blocks;
+            result["dual_replica_blocks"] = dual_blocks;
+            result["slc_cross_tier_dep_blocks"] = slc_cross_dep;
+            result["slc_pinned_by_tlc_no_dram"] = slc_pinned_tlc_no_dram;
+            result["slc_pinned_by_slc_only"] = slc_pinned_slc_only;
+            result["slc_pinned_by_dram_only"] = slc_pinned_dram_only;
+            result["slc_reclaimable_leaves"] = slc_reclaimable;
+            result["tlc_reclaimable_leaves"] = tlc_reclaimable;
+            result["tlc_with_slc_ancestor"] = tlc_with_slc_anc;
             return result;
         })
         .def("verify_invariants", [](const Simulator& simulator) {
