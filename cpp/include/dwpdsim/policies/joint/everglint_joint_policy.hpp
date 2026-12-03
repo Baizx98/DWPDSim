@@ -19,7 +19,7 @@ struct EverglintJointPolicyConfig {
     std::string mode = "everglint";
     bool admit_storage_hits = false;
     double wear_lambda = 1.0e8;
-    double wear_eta = 0.1;
+    double wear_eta = 0.0;
     std::uint64_t slc_physical_bytes = 0;
     std::uint64_t tlc_physical_bytes = 0;
     double slc_pe_limit = 30000.0;
@@ -30,15 +30,15 @@ struct EverglintJointPolicyConfig {
     std::uint64_t chunk_blocks = 16;
     std::uint64_t candidate_limit = 32;
     std::uint64_t victim_limit = 64;
-    bool use_survival = true;
+    bool use_survival = false;
     bool use_prefix_cost = true;
     bool allow_drop = true;
-    bool use_value_victim = true;
+    bool use_value_victim = false;
     double prior_reuse_prob = 0.5;
     double prior_weight = 10.0;
     double residence_ema_alpha = 0.05;
     double logical_fill_fraction = 1.0;
-    double trim_gamma = 0.25;
+    double trim_gamma = 0.0;
     // Fine-grained ablation, stability, promotion, and closed-loop control knobs
     bool use_cadence_strata = true;
     bool use_jensen_exact = true;
@@ -52,6 +52,17 @@ struct EverglintJointPolicyConfig {
     std::uint64_t dual_window_ns = 600ULL * 1000000000ULL;
     bool use_prefix_monotonicity = true;
     bool victim_remaining_residence = false;
+    // First-principles parameterization:
+    // wear_smooth_mode: "lp" (default L3 norm gradient) | "sigmoid_tau" | "sigmoid_legacy"
+    std::string wear_smooth_mode = "lp";
+    double wear_lp_p = 3.0;
+    double wear_sigmoid_tau = 2.0;
+    // trim_mode: "gc_deriv" (default first-principles Hu 2009 derivative) | "legacy_gamma" | "off"
+    std::string trim_mode = "gc_deriv";
+    // strata_mode: "three_ls" (default cold / fast<=L_S / slow>L_S) | "two_ls" | "four" | "one"
+    std::string strata_mode = "three_ls";
+    // dual_mode: "window_direct" (default direct multiplicative rate law) | "cumulative" | "legacy_ema"
+    std::string dual_mode = "window_direct";
 };
 
 struct EverglintDualSample {
@@ -283,6 +294,9 @@ class EverglintJointPolicy final : public JointCachePolicy {
     AffinityId current_affinity_ = 0;
     double current_req_blocks_ = 1.0;
 
+    double slc_residence_reqs_ = 64.0;
+    std::optional<TimestampNs> dual_start_ns_;
+    std::array<double, 2> dual_start_rho_{0.0, 0.0};
     // Active lambda (equals config_.wear_lambda unless closed-loop dual control is active)
     double active_wear_lambda_ = 1.0e8;
     std::optional<TimestampNs> dual_window_start_ns_;

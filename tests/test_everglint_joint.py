@@ -372,3 +372,40 @@ def test_everglint_decoupled_monotonicity_and_session_hysteresis(tmp_path):
                 assert inv["capacity_violations"] == 0
                 if mono:
                     assert inv["prefix_monotonicity_violations"] == 0
+
+
+def test_everglint_first_principles_defaults_and_invariants(tmp_path):
+    """Verify first-principles L3 wear gradient, GC-derivative TRIM, L_S strata, and direct closed-loop."""
+    reqs = sample_agent_requests()
+    cfg = SimulationConfig(
+        block_size_bytes=512,
+        memory=MemoryConfig(4 * 512),
+        slc=StorageTierConfig(6 * 512, 1),
+        tlc=StorageTierConfig(12 * 512, 1),
+        memory_policy=MemoryPolicyConfig(admit_storage_hits=True),
+        storage_policy=StoragePolicyConfig(
+            kind="everglint_joint",
+            everglint_mode="everglint",
+            everglint_wear_lambda=1.0e5,
+            everglint_slc_physical_bytes=8 * 512,
+            everglint_tlc_physical_bytes=16 * 512,
+            everglint_chunk_blocks=2,
+            everglint_target_life_years=1.0,
+            everglint_dual_step_kappa=0.12,
+            everglint_dual_window_ns=5_000_000_000,
+        ),
+    )
+    assert cfg.storage_policy.everglint_wear_smooth_mode == "lp"
+    assert cfg.storage_policy.everglint_trim_mode == "gc_deriv"
+    assert cfg.storage_policy.everglint_strata_mode == "three_ls"
+    assert cfg.storage_policy.everglint_dual_mode == "window_direct"
+    assert cfg.storage_policy.everglint_wear_eta == 0.0
+    assert not cfg.storage_policy.everglint_use_value_victim
+    with DWPDSimulator(cfg, tmp_path / "fp_defaults.csv") as sim:
+        sim.run(reqs)
+        inv = sim._core.verify_invariants()
+        assert inv["capacity_violations"] == 0
+        assert inv["global_prefix_closure_violations"] == 0
+        assert inv["ssd_prefix_closure_violations"] == 0
+        assert inv["prefix_monotonicity_violations"] == 0
+        assert len(sim._core.everglint_diagnostics()["dual_trace"]) >= 1

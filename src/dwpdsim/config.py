@@ -82,7 +82,7 @@ class StoragePolicyConfig:
     # everglint_joint: unified net-gain Drop / Move-to-SLC / Move-to-TLC policy.
     everglint_mode: str = "everglint"
     everglint_wear_lambda: float = 1.0e8
-    everglint_wear_eta: float = 0.1
+    everglint_wear_eta: float = 0.0
     everglint_slc_physical_bytes: int = 0
     everglint_tlc_physical_bytes: int = 0
     everglint_slc_pe_limit: float = 30000.0
@@ -93,14 +93,14 @@ class StoragePolicyConfig:
     everglint_chunk_blocks: int = 16
     everglint_candidate_limit: int = 32
     everglint_victim_limit: int = 64
-    everglint_use_survival: bool = True
+    everglint_use_survival: bool = False
     everglint_use_prefix_cost: bool = True
     everglint_allow_drop: bool = True
-    everglint_use_value_victim: bool = True
+    everglint_use_value_victim: bool = False
     everglint_prior_reuse_prob: float = 0.5
     everglint_prior_weight: float = 10.0
     everglint_residence_ema_alpha: float = 0.05
-    everglint_trim_gamma: float = 0.25
+    everglint_trim_gamma: float = 0.0
     everglint_use_cadence_strata: bool = True
     everglint_use_jensen_exact: bool = True
     everglint_use_session_coherence: bool = True
@@ -113,6 +113,12 @@ class StoragePolicyConfig:
     everglint_dual_window_ns: int = 600 * 1_000_000_000
     everglint_use_prefix_monotonicity: bool = True
     everglint_victim_remaining_residence: bool = False
+    everglint_wear_smooth_mode: str = "lp"
+    everglint_wear_lp_p: float = 3.0
+    everglint_wear_sigmoid_tau: float = 2.0
+    everglint_trim_mode: str = "gc_deriv"
+    everglint_strata_mode: str = "three_ls"
+    everglint_dual_mode: str = "window_direct"
 
 
 @dataclass(frozen=True, slots=True)

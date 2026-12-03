@@ -126,6 +126,12 @@ class DWPDSimulator:
             everglint_dual_window_ns=storage.everglint_dual_window_ns,
             everglint_use_prefix_monotonicity=storage.everglint_use_prefix_monotonicity,
             everglint_victim_remaining_residence=storage.everglint_victim_remaining_residence,
+            everglint_wear_smooth_mode=storage.everglint_wear_smooth_mode,
+            everglint_wear_lp_p=storage.everglint_wear_lp_p,
+            everglint_wear_sigmoid_tau=storage.everglint_wear_sigmoid_tau,
+            everglint_trim_mode=storage.everglint_trim_mode,
+            everglint_strata_mode=storage.everglint_strata_mode,
+            everglint_dual_mode=storage.everglint_dual_mode,
         )
         self._processed_requests = 0
         self._next_progress_request = config.progress_interval_requests

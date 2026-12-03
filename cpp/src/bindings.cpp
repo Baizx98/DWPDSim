@@ -457,7 +457,13 @@ PYBIND11_MODULE(_core, module) {
                          double everglint_dual_step_kappa,
                          std::uint64_t everglint_dual_window_ns,
                          bool everglint_use_prefix_monotonicity,
-                         bool everglint_victim_remaining_residence
+                         bool everglint_victim_remaining_residence,
+                         const std::string& everglint_wear_smooth_mode,
+                         double everglint_wear_lp_p,
+                         double everglint_wear_sigmoid_tau,
+                         const std::string& everglint_trim_mode,
+                         const std::string& everglint_strata_mode,
+                         const std::string& everglint_dual_mode
                      ) {
                 if (storage_policy == "everglint_joint") {
                     const EverglintJointPolicyConfig joint_cfg{
@@ -496,6 +502,12 @@ PYBIND11_MODULE(_core, module) {
                         everglint_dual_window_ns,
                         everglint_use_prefix_monotonicity,
                         everglint_victim_remaining_residence,
+                        everglint_wear_smooth_mode,
+                        everglint_wear_lp_p,
+                        everglint_wear_sigmoid_tau,
+                        everglint_trim_mode,
+                        everglint_strata_mode,
+                        everglint_dual_mode,
                     };
                     return std::make_unique<Simulator>(
                         std::move(config),
@@ -648,7 +660,7 @@ PYBIND11_MODULE(_core, module) {
             py::arg("shadow_tlc_physical_blocks") = 0ULL,
             py::arg("everglint_mode") = "everglint",
             py::arg("everglint_wear_lambda") = 1.0e8,
-            py::arg("everglint_wear_eta") = 0.1,
+            py::arg("everglint_wear_eta") = 0.0,
             py::arg("everglint_slc_physical_bytes") = 0ULL,
             py::arg("everglint_tlc_physical_bytes") = 0ULL,
             py::arg("everglint_slc_pe_limit") = 30000.0,
@@ -659,14 +671,14 @@ PYBIND11_MODULE(_core, module) {
             py::arg("everglint_chunk_blocks") = 16ULL,
             py::arg("everglint_candidate_limit") = 32ULL,
             py::arg("everglint_victim_limit") = 64ULL,
-            py::arg("everglint_use_survival") = true,
+            py::arg("everglint_use_survival") = false,
             py::arg("everglint_use_prefix_cost") = true,
             py::arg("everglint_allow_drop") = true,
-            py::arg("everglint_use_value_victim") = true,
+            py::arg("everglint_use_value_victim") = false,
             py::arg("everglint_prior_reuse_prob") = 0.5,
             py::arg("everglint_prior_weight") = 10.0,
             py::arg("everglint_residence_ema_alpha") = 0.05,
-            py::arg("everglint_trim_gamma") = 0.25,
+            py::arg("everglint_trim_gamma") = 0.0,
             py::arg("everglint_use_cadence_strata") = true,
             py::arg("everglint_use_jensen_exact") = true,
             py::arg("everglint_use_session_coherence") = true,
@@ -678,7 +690,13 @@ PYBIND11_MODULE(_core, module) {
             py::arg("everglint_dual_step_kappa") = 0.0,
             py::arg("everglint_dual_window_ns") = 600000000000ULL,
             py::arg("everglint_use_prefix_monotonicity") = true,
-            py::arg("everglint_victim_remaining_residence") = false
+            py::arg("everglint_victim_remaining_residence") = false,
+            py::arg("everglint_wear_smooth_mode") = "lp",
+            py::arg("everglint_wear_lp_p") = 3.0,
+            py::arg("everglint_wear_sigmoid_tau") = 2.0,
+            py::arg("everglint_trim_mode") = "gc_deriv",
+            py::arg("everglint_strata_mode") = "three_ls",
+            py::arg("everglint_dual_mode") = "window_direct"
         )
         .def("storage_performance", [](const Simulator& simulator) {
             py::dict result;

@@ -188,10 +188,26 @@ EverglintJointPolicy::EverglintJointPolicy(EverglintJointPolicyConfig config)
 }
 
 std::size_t EverglintJointPolicy::session_stratum(AffinityId sid) const noexcept {
-    if (!config_.use_cadence_strata) {
+    if (!config_.use_cadence_strata || config_.strata_mode == "one") {
         return 0;
     }
     const auto it = sessions_.find(sid);
+    if (config_.strata_mode == "two_ls") {
+        // 2 hardware-anchored strata: 0 = fast returning session (ema_gap <= L_S),
+        // 1 = slow or first-turn cold session.
+        if (it != sessions_.end() && it->second.req_count >= 2 &&
+            it->second.ema_gap > 0.0 && it->second.ema_gap <= slc_residence_reqs_) {
+            return 0;
+        }
+        return 1;
+    }
+    if (config_.strata_mode == "three_ls") {
+        // 3 hardware-anchored strata: 0 = first-turn cold, 1 = fast (<= L_S), 2 = slow (> L_S).
+        if (it == sessions_.end() || it->second.req_count < 2 || it->second.ema_gap <= 0.0) {
+            return 0;
+        }
+        return (it->second.ema_gap <= slc_residence_reqs_) ? 1 : 2;
+    }
     if (it == sessions_.end() || it->second.req_count < 2 || it->second.ema_gap <= 0.0) {
         return 0;
     }
@@ -243,12 +259,22 @@ void EverglintJointPolicy::on_request_begin(
         global_write_blocks_per_req_ema_ =
             (1.0 - rate_alpha) * global_write_blocks_per_req_ema_ + rate_alpha * total_w;
     }
+    {
+        const double res_s = effective_residence(StorageTier::Slc, storage);
+        if (res_s > 1.0) {
+            slc_residence_reqs_ = res_s;
+        }
+    }
 
-    // Optional closed-loop target-lifetime primal-dual lambda controller.
+    // Optional closed-loop target-lifetime lambda controller.
     if (config_.target_life_years > 0.0 && config_.dual_step_kappa > 0.0 &&
         config_.dual_window_ns > 0) {
         const double rho_s = region_wear(StorageTier::Slc, storage);
         const double rho_t = region_wear(StorageTier::Tlc, storage);
+        if (!dual_start_ns_.has_value()) {
+            dual_start_ns_ = request.timestamp_ns;
+            dual_start_rho_ = {rho_s, rho_t};
+        }
         if (!dual_window_start_ns_.has_value()) {
             dual_window_start_ns_ = request.timestamp_ns;
             dual_window_start_rho_ = {rho_s, rho_t};
@@ -260,14 +286,35 @@ void EverglintJointPolicy::on_request_begin(
                 const double d_rho_s = std::max(0.0, rho_s - dual_window_start_rho_[0]);
                 const double d_rho_t = std::max(0.0, rho_t - dual_window_start_rho_[1]);
                 const double obs_rate = std::max(d_rho_s, d_rho_t) / dt_years;
-                constexpr double alpha_r = 0.5;
-                dual_rate_ema_ = dual_rate_ema_.has_value()
-                                     ? ((1.0 - alpha_r) * (*dual_rate_ema_) + alpha_r * obs_rate)
-                                     : obs_rate;
                 const double target_rate = 1.0 / config_.target_life_years;
-                const double rel_err = std::clamp((*dual_rate_ema_) / target_rate - 1.0, -1.0, 1.0);
+                double tracked_rate = obs_rate;
+                double step_arg = 0.0;
+                if (config_.dual_mode == "window_direct") {
+                    tracked_rate = obs_rate;
+                    step_arg = config_.dual_step_kappa * ((obs_rate - target_rate) / target_rate);
+                    // Guard only against numeric overflow in exp()
+                    step_arg = std::clamp(step_arg, -2.0, 2.0);
+                } else if (config_.dual_mode == "cumulative") {
+                    const double tot_years =
+                        static_cast<double>(request.timestamp_ns - *dual_start_ns_) / year_ns;
+                    const double cum_rho = std::max(
+                        std::max(0.0, rho_s - dual_start_rho_[0]),
+                        std::max(0.0, rho_t - dual_start_rho_[1])
+                    );
+                    tracked_rate = tot_years > 0.0 ? (cum_rho / tot_years) : obs_rate;
+                    step_arg = config_.dual_step_kappa * ((tracked_rate - target_rate) / target_rate);
+                    step_arg = std::clamp(step_arg, -2.0, 2.0);
+                } else {
+                    constexpr double alpha_r = 0.5;
+                    dual_rate_ema_ = dual_rate_ema_.has_value()
+                                         ? ((1.0 - alpha_r) * (*dual_rate_ema_) + alpha_r * obs_rate)
+                                         : obs_rate;
+                    tracked_rate = *dual_rate_ema_;
+                    const double rel_err = std::clamp(tracked_rate / target_rate - 1.0, -1.0, 1.0);
+                    step_arg = config_.dual_step_kappa * rel_err;
+                }
                 active_wear_lambda_ = std::clamp(
-                    active_wear_lambda_ * std::exp(config_.dual_step_kappa * rel_err),
+                    active_wear_lambda_ * std::exp(step_arg),
                     1.0e9,
                     3.0e11
                 );
@@ -275,7 +322,7 @@ void EverglintJointPolicy::on_request_begin(
                     request.timestamp_ns,
                     active_wear_lambda_,
                     obs_rate,
-                    *dual_rate_ema_,
+                    tracked_rate,
                     target_rate,
                     rho_s,
                     rho_t,
@@ -660,17 +707,19 @@ double EverglintJointPolicy::effective_waf(
     if (cap == 0) {
         return base_waf;
     }
-    const double u_log = static_cast<double>(ts.used_blocks()) / static_cast<double>(cap);
     const std::uint64_t logical_bytes = cap * storage.block_size_bytes();
     const std::uint64_t phys_bytes =
         tier == StorageTier::Slc
             ? (config_.slc_physical_bytes ? config_.slc_physical_bytes : logical_bytes)
             : (config_.tlc_physical_bytes ? config_.tlc_physical_bytes : logical_bytes);
-    const double fill_ratio =
-        phys_bytes > 0 ? std::clamp(static_cast<double>(logical_bytes) / static_cast<double>(phys_bytes), 0.5, 0.98)
-                       : 0.90;
-    // Macroscopic steady-state greedy-GC WAF proxy: scales inversely with effective free fraction.
-    const double eff_free = std::max(0.08, 1.0 - u_log * fill_ratio);
+    if (phys_bytes == 0) {
+        return base_waf;
+    }
+    const double u_phys =
+        static_cast<double>(ts.used_blocks() * storage.block_size_bytes()) /
+        static_cast<double>(phys_bytes);
+    // Hu et al. (2009) analytical greedy-GC WAF: max(1, 1 / (2 * (1 - u_phys))).
+    const double eff_free = std::max(1.0e-6, 1.0 - u_phys);
     const double gc_waf = std::max(1.0, 0.5 / eff_free);
     return base_waf * gc_waf;
 }
@@ -700,8 +749,25 @@ double EverglintJointPolicy::tier_minimax_weight(
         }
         return 0.5;
     }
+    if (config_.wear_smooth_mode == "lp") {
+        const double p = std::max(1.0, config_.wear_lp_p);
+        const double rho_k = (tier == StorageTier::Slc) ? rho_s : rho_t;
+        const double scale = std::max(rho_s, rho_t);
+        if (scale <= 1.0e-18) {
+            return std::pow(2.0, -(p - 1.0) / p);
+        }
+        const double ns = rho_s / scale;
+        const double nt = rho_t / scale;
+        const double norm_p = scale * std::pow(std::pow(ns, p) + std::pow(nt, p), 1.0 / p);
+        return std::pow(rho_k / norm_p, p - 1.0);
+    }
+    if (config_.wear_smooth_mode == "sigmoid_tau") {
+        const double total = rho_s + rho_t;
+        const double z = total > 1e-18 ? (config_.wear_sigmoid_tau * diff / total) : 0.0;
+        return 1.0 / (1.0 + std::exp(-z));
+    }
     const double total = rho_s + rho_t;
-    const double z = total > 1e-15 ? std::clamp(6.0 * diff / total, -12.0, 12.0) : 0.0;
+    const double z = total > 1e-18 ? (6.0 * diff / total) : 0.0;
     return 1.0 / (1.0 + std::exp(-z));
 }
 
@@ -726,30 +792,38 @@ double EverglintJointPolicy::marginal_wear(
         return next - wear_potential(rho_s, rho_t);
     }
     const double minimax_weight = tier_minimax_weight(tier, storage);
-    return (minimax_weight + config_.wear_eta) * delta;
+    const double eta_term =
+        (config_.wear_smooth_mode == "lp" || config_.wear_smooth_mode == "sigmoid_tau")
+            ? 0.0
+            : config_.wear_eta;
+    return (minimax_weight + eta_term) * delta;
 }
 
 double EverglintJointPolicy::uniform_marginal_wear(
     std::uint64_t write_bytes,
     const StorageView& storage
 ) const noexcept {
+    const double eta_term =
+        (config_.wear_smooth_mode == "lp" || config_.wear_smooth_mode == "sigmoid_tau")
+            ? 0.0
+            : config_.wear_eta;
     if (mode_ == Mode::GandalfTlc) {
         const double delta =
             (config_.tlc_waf_est * static_cast<double>(write_bytes)) /
             region_budget_bytes(StorageTier::Tlc, storage);
-        return (1.0 + config_.wear_eta) * delta;
+        return (1.0 + eta_term) * delta;
     }
     if (mode_ == Mode::GandalfSlc) {
         const double delta =
             (config_.slc_waf_est * static_cast<double>(write_bytes)) /
             region_budget_bytes(StorageTier::Slc, storage);
-        return (1.0 + config_.wear_eta) * delta;
+        return (1.0 + eta_term) * delta;
     }
     // Gandalf-WearShare treats the dual-region SSD as one combined endurance pool B_S + B_T.
     const double total_budget =
         region_budget_bytes(StorageTier::Slc, storage) +
         region_budget_bytes(StorageTier::Tlc, storage);
-    return (1.0 + 2.0 * config_.wear_eta) * (static_cast<double>(write_bytes) / total_budget);
+    return (1.0 + 2.0 * eta_term) * (static_cast<double>(write_bytes) / total_budget);
 }
 
 double EverglintJointPolicy::effective_residence(
@@ -1544,7 +1618,8 @@ std::vector<std::pair<StorageTier, NodeId>> EverglintJointPolicy::collect_proact
     const StorageView& storage
 ) const {
     std::vector<std::pair<StorageTier, NodeId>> result;
-    if (config_.trim_gamma <= 0.0 || active_wear_lambda_ <= 0.0) {
+    if (config_.trim_mode == "off" || active_wear_lambda_ <= 0.0 ||
+        (config_.trim_mode == "legacy_gamma" && config_.trim_gamma <= 0.0)) {
         return result;
     }
     if (current_req_seq_ % 16 != 0) {
@@ -1565,18 +1640,54 @@ std::vector<std::pair<StorageTier, NodeId>> EverglintJointPolicy::collect_proact
         if (leaf_set.empty()) {
             continue;
         }
-        const double excess_waf = std::max(0.0, effective_waf(tier, storage) - 1.0);
-        if (excess_waf <= 0.0) {
-            continue;
-        }
-        const double base_delta =
-            (excess_waf * static_cast<double>(block_size)) / region_budget_bytes(tier, storage);
+        const double eta_term =
+            (config_.wear_smooth_mode == "lp" || config_.wear_smooth_mode == "sigmoid_tau")
+                ? 0.0
+                : config_.wear_eta;
         const double weight =
             (mode_ == Mode::Everglint)
-                ? (tier_minimax_weight(tier, storage) + config_.wear_eta)
-                : (0.5 + config_.wear_eta);
-        const double trim_threshold =
-            config_.trim_gamma * active_wear_lambda_ * weight * base_delta;
+                ? (tier_minimax_weight(tier, storage) + eta_term)
+                : ((config_.wear_smooth_mode == "lp")
+                       ? std::pow(2.0, -(std::max(1.0, config_.wear_lp_p) - 1.0) /
+                                            std::max(1.0, config_.wear_lp_p))
+                       : (0.5 + eta_term));
+        double trim_threshold = 0.0;
+        if (config_.trim_mode == "gc_deriv") {
+            const auto& ts = storage.storage().tier(tier);
+            const std::uint64_t cap = ts.capacity_blocks();
+            if (cap == 0) {
+                continue;
+            }
+            const std::uint64_t logical_bytes = cap * block_size;
+            const std::uint64_t phys_bytes =
+                tier == StorageTier::Slc
+                    ? (config_.slc_physical_bytes ? config_.slc_physical_bytes : logical_bytes)
+                    : (config_.tlc_physical_bytes ? config_.tlc_physical_bytes : logical_bytes);
+            if (phys_bytes == 0) {
+                continue;
+            }
+            const double u_phys =
+                static_cast<double>(ts.used_blocks() * block_size) /
+                static_cast<double>(phys_bytes);
+            if (u_phys <= 0.5) {
+                continue;
+            }
+            // First-principles marginal GC write amplification over one pool turnover:
+            // dW_GC(e) = u_phys * A'(u_phys) * b = [u_phys / (2 * (1 - u_phys)^2)] * b.
+            const double eff_free = std::max(1.0e-6, 1.0 - u_phys);
+            const double gc_deriv_bytes =
+                (u_phys / (2.0 * eff_free * eff_free)) * static_cast<double>(block_size);
+            const double base_delta = gc_deriv_bytes / region_budget_bytes(tier, storage);
+            trim_threshold = active_wear_lambda_ * weight * base_delta;
+        } else {
+            const double excess_waf = std::max(0.0, effective_waf(tier, storage) - 1.0);
+            if (excess_waf <= 0.0) {
+                continue;
+            }
+            const double base_delta =
+                (excess_waf * static_cast<double>(block_size)) / region_budget_bytes(tier, storage);
+            trim_threshold = config_.trim_gamma * active_wear_lambda_ * weight * base_delta;
+        }
         if (trim_threshold <= 0.0) {
             continue;
         }
